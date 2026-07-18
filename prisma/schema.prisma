@@ -1,0 +1,91 @@
+/// This schema describes the production persistence model that the in-memory
+/// repositories in `src/lib/db/mockStore.ts` emulate for learning purposes.
+/// API routes and services do not call Prisma directly in this project because
+/// the prompt explicitly asked for placeholders instead of real installation.
+/// A junior engineer often skips explicit ownership and expiry fields here,
+/// which makes lock conflicts and stale lease cleanup impossible to reason about.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum AppRole {
+  ADMIN
+  OPERATOR
+  VIEWER
+}
+
+enum LockState {
+  ACTIVE
+  EXPIRED
+  RELEASED
+  STALE
+}
+
+enum LockMode {
+  OPTIMISTIC
+  PESSIMISTIC
+}
+
+enum LockScopeType {
+  RESOURCE
+  USER
+  JOB
+}
+
+model User {
+  id          String       @id
+  email       String       @unique
+  displayName String
+  role        AppRole
+  serviceName String
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+  locks       LockRecord[]
+  auditEvents LockAuditEvent[]
+}
+
+model LockRecord {
+  id               String           @id
+  scopeKey         String           @unique
+  scopeType        LockScopeType
+  scopeId          String
+  resourceLabel    String
+  mode             LockMode
+  state            LockState
+  ownerUserId      String
+  ownerToken       String
+  ownerService     String
+  acquisitionCount Int              @default(0)
+  contentionCount  Int              @default(0)
+  version          Int              @default(1)
+  leaseExpiresAt   DateTime
+  lastAcquiredAt   DateTime?
+  lastReleasedAt   DateTime?
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
+  owner            User             @relation(fields: [ownerUserId], references: [id])
+  auditEvents      LockAuditEvent[]
+
+  @@index([scopeType, scopeId])
+  @@index([state, leaseExpiresAt])
+}
+
+model LockAuditEvent {
+  id          String      @id
+  lockId      String
+  actorUserId String
+  eventType   String
+  summary     String
+  metadata    Json
+  createdAt   DateTime    @default(now())
+  actor       User        @relation(fields: [actorUserId], references: [id])
+  lock        LockRecord  @relation(fields: [lockId], references: [id])
+
+  @@index([lockId, createdAt])
+}

@@ -55,3 +55,40 @@
 - What it calls: `src/lib/db/mockData.ts`.
 - What would break or become insecure if this file were wrong: The whole learning project would stop behaving like a coordinated system and race-condition demos would become fake.
 - What a junior engineer would likely miswrite here: They would create a new store instance per request.
+
+## src/lib/db/storeSingleton.ts (added)
+- What it does: Exposes one `MockStore` per Node process via `globalThis.__lockLabStore` (`src/lib/db/storeSingleton.ts:14-22`).
+- What calls it: `src/repositories/lockRepository.ts:13`, `src/repositories/lockAuditRepository.ts:13`, `src/repositories/userRepository.ts:13`, and the two service test files that call `store.resetForTests()` (`src/services/__tests__/lockOwnershipIsolation.test.ts:8`, `src/services/__tests__/lockStateTransitions.test.ts:8`).
+- What it calls: `src/lib/db/mockStore.ts`.
+- What would break or become insecure if this file were wrong: Without the `globalThis` hop, `next dev` hot reload would discard lock state and the per-scope promise chains. With it, the store is still per-process: two processes would each grant the same scope.
+- What a junior engineer would likely miswrite here: Assuming this makes the lock "distributed".
+
+## src/lib/http/apiClient.ts (added)
+- What it does: Adds the actor header to every browser request and throws on non-2xx (`src/lib/http/apiClient.ts:22-43`).
+- What calls it: `src/hooks/useLockDashboard.ts` and `src/hooks/useLockActions.ts`.
+- What it calls: `fetch`.
+- What would break or become insecure if this file were wrong: Forgetting the header silently turns every request into Olivia (`src/lib/auth/session.ts:16`, `:28`). Today's version also discards lock-failure detail: it reads `payload.message`, which lock failures do not have (`:39`).
+- What a junior engineer would likely miswrite here: Assuming every error body has the same shape. Auth errors are `{ message }`; lock failures are `{ ok: false, failure: { code, message, ... } }`.
+
+## Verified risk per file
+
+The "what would break" lines above describe hypothetical regressions. This table records what is already true in the current code for each load-bearing file.
+
+| File | Already-present issue | Evidence | Severity in a learning lab / in production |
+| --- | --- | --- | --- |
+| `src/services/lockService.ts` | Pre-check conflicts skip audit and contention metrics | `:47-49` vs `:75-94` | low / medium (misleading ops metrics) |
+| `src/services/lockService.ts` | Ownership is per-user, not per-lease; `ownerToken` never checked | `:139`, `:197`; token written at `src/repositories/lockRepository.ts:114` | low / high (stale-holder release, scratch check C8) |
+| `src/services/lockService.ts` | Admin renew of others is not flagged in audit metadata | `:139`, `:167-175` | low / medium |
+| `src/repositories/lockRepository.ts` | Only acquire is serialized; other writes use bare `save()` | `:42-48`, `:84-100` | none in-process / high if ported to an async DB without a transaction |
+| `src/repositories/lockRepository.ts` | Row id reused across holders, so lease history lives only in the audit log | `:106` | low / medium |
+| `src/lib/http/routeContext.ts` | `ZodError` and JSON `SyntaxError` become 500 | `:31-41` | low / medium (wrong status, no logging) |
+| `src/lib/auth/permissions.ts` | `locks:force_release` granted but unused | `:15` | low / medium (permission map is not the real policy) |
+| `src/lib/auth/session.ts` | Missing header → default operator; header is unauthenticated | `:16`, `:28` | expected for a demo / critical if copied |
+| `src/lib/validation/lockSchemas.ts` | Bounds are sound; comment at `:27` refers to a refinement that does not exist | `:18-35` | cosmetic |
+| `src/services/simulationService.ts` | Release result ignored; actors impersonated with the caller's permissions; critical sections never overlap | `:43`, `:68-84`, `:40` | low / medium |
+| `src/components/dashboard/LockDashboard.tsx` | Error banner shows "Request failed." for all lock failures (via `apiClient`) | `:78-87` | low |
+| `src/lib/db/mockStore.ts` | `runSerialized` is correct (scratch check C2) | `:64-84` | — |
+
+## If you only have ten minutes
+
+Read, in this order: `src/services/lockService.ts:40-122` (acquire), `src/repositories/lockRepository.ts:46-82` (the gate's two callers), `src/lib/db/mockStore.ts:64-84` (the gate), `src/services/lockService.ts:180-238` (release and the ownership rule). Those roughly 200 lines contain every concurrency decision in the app.

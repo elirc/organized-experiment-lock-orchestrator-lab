@@ -71,3 +71,102 @@
 **What to look for:** Actor switching, `useDeferredValue`, and how the component delegates all reads and writes to hooks.
 **What to trace:** This file calls `src/hooks/useLockDashboard.ts` and `src/hooks/useLockActions.ts`, which in turn hit the API routes.
 **What a junior would likely miss:** The form state lives here, but the real rules do not.
+
+## Step 13 — src/lib/db/storeSingleton.ts and src/lib/http/apiClient.ts (added after verification)
+**Why read this:** These two short files decide what "distributed" and "error handling" actually mean in this app.
+**What to look for:** `globalThis.__lockLabStore` (`src/lib/db/storeSingleton.ts:18-22`) and `payload.message ?? "Request failed."` (`src/lib/http/apiClient.ts:39`).
+**What to trace:** Every repository imports `store` from the singleton; every hook goes through `apiClient`.
+**What a junior would likely miss:** The lock is process-wide, not distributed; and lock failures (`{ ok: false, failure }`) have no top-level `message`, so the UI shows "Request failed." for all of them.
+
+## Corrections to the steps above
+
+- Step 3 says `mockStore.ts` is "used by" the three repositories. Strictly, they import the instance from `src/lib/db/storeSingleton.ts:18`; `mockStore.ts` only defines the class. The difference matters: a test that constructs `new MockStore()` gets a separate world that no service can see.
+- Step 6 says every API route calls `createRouteContext()` "before parsing or service execution". True. But the parse errors that follow are converted by `errorToResponse()`, which has no `ZodError` branch (`src/lib/http/routeContext.ts:31-41`), so they become 500s.
+- Step 8 says "Optimistic locking still needs an atomic compare-and-swap at write time." True, and present (`src/repositories/lockRepository.ts:58`). But in this codebase the expected version is read by the server one line earlier (`src/services/lockService.ts:45`, `:54`), not supplied by the client, so the compare can only fail during a same-turn race.
+- Step 11 says "a simulation that does not deliberately overlap requests can teach the wrong system behavior". The simulation overlaps holds, not acquire critical sections (scratch checks C6 and C7 below).
+
+## Goal / Check exercise ladder
+
+Work through these in order. Each rung names the file:line it depends on. Rungs marked **[RUN]** were executed during the verification pass (method and results below); the others are for you to do in the real project with `npm test` once dependencies are installed.
+
+### Rung 1 — read the state machine
+
+**Goal:** Predict `canRenew`, `canRelease`, `canReacquire` for each of `ACTIVE`, `EXPIRED`, `RELEASED`, `STALE`, and `null`.
+**Check [RUN, C1]:** Only `ACTIVE` renews/releases; everything except `ACTIVE` (and `null`) can be reacquired (`src/services/lockStateMachine.ts:14-25`). Passed.
+
+### Rung 2 — understand the scope gate
+
+**Goal:** Explain why `tail = previous.then(() => gate)` (`src/lib/db/mockStore.ts:70`) is stored *before* `await previous` (`:73`).
+**Check [RUN, C2]:** Start three overlapping operations on one key, the first one slow. Observed log: `start a, end a, start b, end b, start c, end c`, and the `scopeChains` map is empty afterwards (`:80-82`). Passed. If the tail were stored after the `await`, the second and third callers would both chain off the same `previous` and run concurrently.
+
+### Rung 3 — find the check-then-set
+
+**Goal:** Locate the read that happens outside the gate and the read that happens inside it.
+**Check:** Outside: `src/services/lockService.ts:45`. Inside: `src/repositories/lockRepository.ts:55` (optimistic) and `:74` (pessimistic). The inside read is the authoritative one.
+
+### Rung 4 — prove the gate catches a race
+
+**Goal:** Make two acquires pass the outside check simultaneously.
+**Check [RUN, C3/C4]:** `Promise.all([acquire(Olivia), acquire(Pavel)])` in one synchronous turn. Optimistic: second result is `LOCK_VERSION_CONFLICT`. Pessimistic: second is `LOCK_HELD`. In both cases exactly one `LOCK_CONFLICT` event is written and (optimistic) `contentionCount` becomes 1. Passed.
+
+### Rung 5 — find what the gate does not cover
+
+**Goal:** List every write to the lock map that does not go through `runSerialized`.
+**Check:** `save()` calls at `src/services/lockService.ts:82`, `:160`, `:218`, and `src/repositories/lockRepository.ts:89` (inside `expireLocks`). Explain why they are still safe in one process (no `await` between read and write) and why they would not be against a real database.
+
+### Rung 6 — measure the conflict metrics
+
+**Goal:** Predict "Recent conflicts" after acquiring a lock as Olivia and then trying the same scope as Pavel.
+**Check [RUN, C5]:** Pavel gets `LOCK_HELD` from the pre-check; zero `LOCK_CONFLICT` events; `contentionCount` stays 0. Passed — this confirms the metric under-counts.
+
+### Rung 7 — measure the simulator
+
+**Goal:** Predict the outcome of the default simulation and whether the gate is ever contended.
+**Check [RUN, C6]:** `RELEASED, FALLBACK, FALLBACK, FALLBACK`; actors Alex, Olivia, Pavel, Nina; zero `LOCK_CONFLICT`; gate never contended. Passed.
+**Check [RUN, C7]:** Same with the 30 ms stagger set to 0. Expected (hypothesis) that conflicts would appear; observed zero. The first version of this check asserted 3 conflicts and **failed**; it was rewritten to assert what the code actually does. Each `setTimeout` callback runs the whole acquire path to completion in microtasks before the next callback.
+
+### Rung 8 — break ownership with a stale holder
+
+**Goal:** Release a newer lease using an older lease's identity.
+**Check [RUN, C8]:** Olivia acquires, the row is forced past expiry, Olivia acquires again (same row `id`, different `ownerToken`), then the "old" Olivia releases by id → `ok: true`, row `RELEASED`. Passed — fencing gap confirmed.
+
+### Rung 9 — admin override
+
+**Goal:** Confirm who can renew and release another user's lock.
+**Check [RUN, C9]:** Olivia releasing Nina's lock → `LOCK_NOT_OWNER`; Alex (ADMIN) renewing it → `ok`; Alex releasing it → `ok`. Passed.
+
+### Rung 10 — lazy expiry
+
+**Goal:** Show that time alone does not expire a lease.
+**Check [RUN, C10]:** Force `leaseExpiresAt` into the past; the stored row is still `ACTIVE`; the owner's renew then returns `LOCK_EXPIRED` and the row becomes `EXPIRED`. Passed.
+
+### Rung 11 — actor selection
+
+**Goal:** Predict the actors for `requestCount: 6`.
+**Check [RUN, C11]:** `alex, olivia, pavel, nina, alex, olivia` — the admin is always actor #0 and identities repeat. Passed.
+
+### Rung 12 — HTTP status for bad input (do it in the real project)
+
+**Goal:** Determine the status of `POST /api/locks` with `leaseDurationSeconds: 1`.
+**Check:** Write a route-level test modelled on `src/app/api/simulations/__tests__/route.test.ts` that calls `POST` from `src/app/api/locks/route.ts` with an `OPERATOR` header. Based on `src/lib/http/routeContext.ts:31-41` the honest expectation is `500`. Then add a `ZodError` branch to `errorToResponse()` and flip the expectation to `400`.
+
+### Rung 13 — fencing fix (do it in the real project)
+
+**Goal:** Make rung 8 fail.
+**Check:** Require `ownerToken` on release (and renew), compare it with `lock.ownerToken`, and add a vitest case reproducing rung 8 that now expects `LOCK_NOT_OWNER`.
+
+### Rung 14 — honest conflict accounting (do it in the real project)
+
+**Goal:** Make rung 6 report one conflict.
+**Check:** Record `LOCK_CONFLICT` and bump `contentionCount` on the pre-check path (`src/services/lockService.ts:47-49`), then rerun the default simulation in the browser and confirm the "Recent conflicts" card reads 3.
+
+## How the [RUN] checks were executed
+
+- No packages were installed and the real vitest suite was **not** run (there is no `node_modules`).
+- The lock logic was transcribed, with TypeScript types removed and no behavioural changes, from `src/lib/db/mockStore.ts`, `src/repositories/lockRepository.ts`, `src/services/lockService.ts`, `src/services/lockStateMachine.ts`, `src/services/simulationService.ts`, and the user list in `src/lib/db/mockData.ts` into a single scratch `.mjs` module, then exercised with `node --test` (Node 22). Additions made for testing only: the store takes its seed data as constructor arguments instead of using the `globalThis` singleton, an instrumentation counter records whether `runSerialized` was ever entered while the same key was busy, and the simulation's 30 ms stagger was made a parameter (default 30) so C7 could set it to 0.
+- Result: 11 checks, 11 passing after C7 was corrected from its wrong initial hypothesis.
+- Because these are transcriptions, they prove properties of the logic, not of the Next.js runtime (for example, they do not exercise route handlers, Zod, or `globalThis` sharing across hot reloads).
+
+## Scope note (honesty cap)
+
+The documentation set was asked to grow roughly five- to seven-fold. It has grown to roughly three times its original length (about 5,100 to 15,600 words). That is the cap that grounded material supports for this codebase: the app has five API routes, one service with three lifecycle methods, and a 20-line serialization primitive. Every additional paragraph would have had to restate the same lines or drift into generic distributed-locking theory that this code does not demonstrate. The expansion therefore concentrates on line-referenced traces, verified corrections to earlier claims, and the executed checks above.

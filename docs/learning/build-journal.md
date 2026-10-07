@@ -130,3 +130,62 @@
 - `src/hooks/useLockActions.ts` — verify mutations invalidate the dashboard query.
 - `src/services/__tests__/lockOwnershipIsolation.test.ts` — verify ownership boundaries are covered.
 - Junior reviewer trap: approving the dashboard visuals without checking that the selected actor actually changes backend behavior.
+
+## Verification pass: reviewer focus items checked against the code
+
+The PR slices above list what a reviewer should verify. This section records what a verification pass against the current source actually found for each item. "Holds" means the claim is supported by the cited lines; "Partly" or "Does not hold" means the claim needs the correction given.
+
+### Slice 1
+
+| Reviewer focus | Verdict | Evidence |
+| --- | --- | --- |
+| `runSerialized()` really serializes same-scope work | Holds, for the work routed through it | `src/lib/db/mockStore.ts:64-84`. Scratch check C2 runs three overlapping operations on one key and observes strict start/end order. But only acquire uses it (`src/repositories/lockRepository.ts:54`, `:73`); renew, release, expiry and the contention bump call `save()` directly. They are safe only because they are synchronous. |
+| `acquireOptimistically()` checks the version inside the atomic section | Holds | `src/repositories/lockRepository.ts:54-58`. Scratch check C3: two same-tick optimistic acquires → one `ok`, one `LOCK_VERSION_CONFLICT`. |
+| `scopeKey` unique, `leaseExpiresAt` indexed with state | Holds in the schema only | `prisma/schema.prisma:55`, `:76`. The schema is not used at runtime. |
+| Trap: "is the compare-and-swap actually atomic?" | Holds in one process, does not hold across processes | Atomicity comes from one JavaScript event loop plus a `Map` of promise chains on `globalThis` (`src/lib/db/storeSingleton.ts:18`). A second process has a second store. |
+
+### Slice 2
+
+| Reviewer focus | Verdict | Evidence |
+| --- | --- | --- |
+| Auth runs before parsing or service calls | Holds | Every route calls `createRouteContext()` as its first statement inside `try` (`src/app/api/locks/route.ts:20`, `:35`; `src/app/api/locks/[lockId]/renew/route.ts:22`; `src/app/api/locks/[lockId]/release/route.ts:22`; `src/app/api/simulations/route.ts:18`). |
+| Role mapping matches product rules | Partly | The map is coherent (`src/lib/auth/permissions.ts:14-18`), but `locks:force_release` is never checked; admin override uses `role === "ADMIN"` (`src/services/lockService.ts:139`, `:195`). |
+| Simulator limits are bounded | Holds | `requestCount` 2-12, `holdDurationMs` 50-2000, `leaseDurationSeconds` 5-180 (`src/lib/validation/simulationSchemas.ts:19-22`). Worst case is 12 attempts, the last starting after 330 ms, holding at most 2 s. |
+| Not covered by the original focus list | — | Missing header → default OPERATOR (`src/lib/auth/session.ts:16`, `:28`); Zod failures → 500, not 400 (`src/lib/http/routeContext.ts:31-41`). |
+
+### Slice 3
+
+| Reviewer focus | Verdict | Evidence |
+| --- | --- | --- |
+| Owner checks in `renewLock()` and `releaseLock()` | Holds at user granularity | `src/services/lockService.ts:139`, `:197`. Does not distinguish two leases held by the same user (scratch check C8). `ownerToken` is unused. |
+| Conflict handling in `acquireLock()` | Partly | The common conflict path (pre-check, `:47-49`) skips audit and metrics. Only in-section conflicts write `LOCK_CONFLICT`. |
+| Transition helpers encode the intended lifecycle | Holds for the three states that are used | `src/services/lockStateMachine.ts:14-25`; scratch check C1. `STALE` is never entered. |
+| Events created on every meaningful transition | Partly | Acquire, renew, release, expiry: yes. Pre-check conflicts: no. Simulation start/end: no (`LOCK_SIMULATION` unused). |
+
+### Slice 4
+
+| Reviewer focus | Verdict | Evidence |
+| --- | --- | --- |
+| Validation and auth happen before service calls | Holds | `src/app/api/locks/route.ts:35-38`. |
+| `locks:simulate` required | Holds | `src/app/api/simulations/route.ts:18`; covered by `src/app/api/simulations/__tests__/route.test.ts`. |
+| Domain failures map to the right statuses | Holds on the server, lost on the client | `src/lib/http/lockApiResponse.ts:14-29` is correct; `src/lib/http/apiClient.ts:38-40` reduces every lock failure to "Request failed.". |
+| Trap: 200 for conflicts | Not present | Conflicts are 409. Validation errors are the status bug (500). |
+
+### Slice 5
+
+| Reviewer focus | Verdict | Evidence |
+| --- | --- | --- |
+| Auth context switching flows through the actor header | Holds | `actorId` state (`src/components/dashboard/LockDashboard.tsx:46`) → `useDeferredValue` (`:50`) → hooks → header (`src/lib/http/apiClient.ts:31`). |
+| Mutations invalidate the dashboard query | Holds | `src/hooks/useLockActions.ts:28-32` uses the same key shape as `src/hooks/useLockDashboard.ts:31`. |
+| Ownership boundaries covered by tests | Partly | `src/services/__tests__/lockOwnershipIsolation.test.ts` covers operator-releases-other. Renew ownership, admin override, and same-user stale release are untested. |
+
+### Decision log, revisited
+
+- **"DB-backed lock rows ... makes versioning, ownership, lease expiry, and audit history visible."** The row is visible, but because the row id is reused across holders (`src/repositories/lockRepository.ts:106`), lease *history* is not: after three acquisitions you have one row with `acquisitionCount: 3` and only the latest owner and token. The audit log is the only history.
+- **"Senior: worries about uniqueness, transaction isolation, and stale read windows, which are surfaced explicitly in `acquireOptimistically()`."** The stale read window is real and visible: `existing` is read at `src/services/lockService.ts:45`, outside the gate, and its `version` is used as the expected version at `:54`. The gate at `src/repositories/lockRepository.ts:58` is what catches the staleness.
+- **"Choice: `resolveSession()` plus `createRouteContext()` ... Senior: looks for where client input stops being trusted, which happens in `src/lib/auth/session.ts`."** Client input stops being trusted for *role*, but the *user id* is still fully client-chosen (`src/lib/auth/session.ts:28`). See `docs/architecture/auth-and-permissions.md`.
+- **"Transport is swappable because the services do not depend on React."** Holds: no file under `src/services` imports React. It is equally true that the services depend on the `globalThis` store through the repositories, so swapping the *persistence* is the harder migration.
+
+### Concurrency simulation: a correction recorded during verification
+
+The original intent (header comment at `src/services/simulationService.ts:8-9` and SENIOR NOTE at `:39`) was to avoid "running requests sequentially and calling it a concurrency test". The verification pass found that the implementation does overlap the *holds* (one winner sleeps while others try) but does not overlap the *acquire critical sections*. Each attempt resumes from its own `setTimeout` callback (`src/services/simulationService.ts:18-22`, `:40`), and the entire acquire path, including the trip through `runSerialized`, completes in microtasks before Node runs the next timer callback. Scratch check C6 confirmed that the per-scope chain is never contended during the default run; check C7 confirmed the same even with the 30 ms stagger removed. The in-section conflict branch (`src/services/lockService.ts:75-107`) is reachable only when two acquires start inside the same synchronous turn (check C3), which the simulator never does.
